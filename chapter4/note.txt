@@ -1,0 +1,102 @@
+#include <sys/stat.h>
+#include <fcntl.h>
+int open(const char *pathname, int flags, ... /* mode_t mode */);
+                                Returns file descriptor on success, or –1 on error
+
+Flag                Purpose                                                             SUS?
+O_RDONLY            Open for reading only                                               v3
+O_WRONLY            Open for writing only                                               v3
+O_RDWR              Open for reading and writing                                        v3
+O_CLOEXEC           Set the close-on-exec flag (since Linux 2.6.23)                     v4
+O_CREAT             Create file if it doesn’t already exist                             v3
+O_DIRECT            File I/O bypasses buffer cache
+O_DIRECTORY         Fail if pathname is not a directory                                 v4
+O_EXCL              With O_CREAT: create file exclusively                               v3
+O_LARGEFILE         Used on 32-bit systems to open large files
+O_NOATIME           Don’t update file last access time on read() (since Linux 2.6.8)
+O_NOCTTY            Don’t let pathname become the controlling terminal                  v3
+O_NOFOLLOW          Don’t dereference symbolic links                                    v4
+O_TRUNC             Truncate existing file to zero length                               v3
+O_APPEND            Writes are always appended to end of file                           v3
+O_ASYNC             Generate a signal when I/O is possible
+O_DSYNC             Provide synchronized I/O data integrity (since Linux 2.6.33)        v3
+O_NONBLOCK          Open in nonblocking mode                                            v3
+O_SYNC              Make file writes synchronous                                        v3
+
+The creat() System Call
+In early UNIX implementations, open() had only two arguments and could not be
+used to create a new file. Instead, the creat() system call was used to create and open
+a new file.
+
+#include <fcntl.h>
+int creat(const char *pathname, mode_t mode);
+= 
+fd = open(pathname, O_WRONLY | O_CREAT | O_TRUNC, mode);
+
+#include <unistd.h>
+ssize_t read(int fd, void *buffer, size_t count);
+                        Returns number of bytes read, 0 on EOF, or –1 on error
+
+#include <unistd.h>
+ssize_t write(int fd, void *buffer, size_t count);
+                        Returns number of bytes written, or –1 on error
+
+#include <unistd.h>
+int close(int fd);
+                        Returns 0 on success, or –1 on error
+
+#include <unistd.h>
+off_t lseek(int fd, off_t offset, int whence);
+                        Returns new file offset if successful, or –1 on error
+The offset argument specifies a value in bytes. (The off_t data type is a signed integer
+type specified by SUSv3.) The whence argument indicates the base point from which offset
+is to be interpreted, and is one of the following values:
+SEEK_SET
+        The file offset is set offset bytes from the beginning of the file.
+SEEK_CUR
+        The file offset is adjusted by offset bytes relative to the current file offset.
+SEEK_END
+        The file offset is set to the size of the file plus offset. In other words, offset is
+        interpreted with respect to the next byte after the last byte of the file.
+
+1. File hole sinh ra thế nào và hoạt động ra sao?
+Khi bạn dùng lseek() nhảy vượt quá cuối file:
++   Nếu gọi read() --> trả về 0 (báo EOF).
++   Nếu gọi write() --> thành công. Khoảng trống nằm ở giữa cuối file cũ và vị trí mới ghi gọi 
+là file hole.
+Điều thú vị nằm ở sự khác biệt giữa góc nhìn của code và thực tế trên ổ đĩa:
++   Với chương trình: Các byte trong hole vẫn tồn tại bình thường: read() đi qua đó sẽ nhận
+về toàn byte 0 (\0).
++   Với ổ đĩa: Filesystem không cấp phát block đĩa nào cho vùng hole (chỉ lưu trong metadata),
+nên gần như không tốn dung lượng thật cho tới khi bạn thực sự ghi dữ liệu vào vùng đó.
+Ví dụ điển hình là file core dump (vùng nhớ ảo của tiến trình rất lớn nhưng phần lớn trống) hay 
+các ổ đĩa ảo (VM disk image).
+
+2. Ranh giới block (Block boundary)
+Filesystem không cấp phát từng byte lẻ mà cấp phát theo block (thường 1024, 2048, hoặc phổ biến 
+nhất là 4096 byte). Nếu mép của hole rơi vào giữa một block thay vì nằm gọn ở ranh giới block, 
+cả block đó vẫn phải được cấp phát thật trên đĩa để chứa phần dữ liệu nằm chung block, và phần 
+thuộc về hole trong block đó được điền bằng byte 0 thật.
+
+3. Không phải filesystem nào cũng hỗ trợ
+Các filesystem gốc Unix/Linux (ext4, XFS, Btrfs...) đều hỗ trợ file hole. Ngược lại, những 
+filesystem như VFAT/FAT32 (USB) không hỗ trợ — nếu bạn tạo hole trên đó, hệ điều hành sẽ phải 
+ghi thật hàng loạt byte 0 xuống đĩa.
+
+4. Hệ quả và cái bẫy hết ổ đĩa (ENOSPC)
+Vì có hole nên kích thước danh nghĩa của file (st_size trong stat(), xem bằng ls -l) có thể 
+lớn hơn rất nhiều so với dung lượng thật trên đĩa (st_blocks trong stat(), xem bằng du -h).
+
+Điều này dẫn đến một tình huống dễ gây bất ngờ: khi bạn ghi dữ liệu vào giữa một file hole, 
+kích thước file không hề tăng, nhưng dung lượng trống trên ổ cứng lại bị giảm đi do kernel 
+phải cấp phát block thật cho vùng đó — và lệnh write() hoàn toàn có thể fail vì hết đĩa 
+(ENOSPC) dù bạn chỉ đang ghi đè trong phạm vi kích thước file đã có.
+
+5. Cách đặt chỗ trước trên đĩa: posix_fallocate() & fallocate()
+Để đảm bảo các lệnh write() về sau chắc chắn không bị lỗi hết đĩa giữa chừng (rất quan 
+trọng với database hoặc trình tải file), chuẩn SUSv3 cung cấp:
+        posix_fallocate(fd, offset, len);
+Hàm này ép kernel cấp phát sẵn block đĩa thật cho dải byte [offset, offset + len).
++   Trước đây: glibc làm thủ công bằng cách ghi một byte 0 vào từng block (chậm, tốn I/O).
++ Từ Linux 2.6.23: Kernel bổ sung syscall fallocate() cho phép cấp phát block trực tiếp ở 
+tầng metadata nhanh hơn nhiều, và posix_fallocate() của glibc sẽ tự động dùng syscall này khi có sẵn.
